@@ -1,0 +1,139 @@
+name: Tugboat Preview on Label
+
+on:
+  pull_request:
+    types: [labeled, unlabeled, synchronize]
+
+permissions:
+  pull-requests: write
+  issues: write
+  contents: read
+
+jobs:
+  trigger-tugboat:
+    name: Trigger Tugboat Preview
+    runs-on: ubuntu-latest
+    
+    # Only run if the "Run Tugboat" label is present
+    if: contains(github.event.pull_request.labels.*.name, 'Run Tugboat')
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Get Tugboat Repository ID
+        id: tugboat-info
+        run: |
+          # You'll need to set TUGBOAT_REPO_ID as a repository variable or secret
+          # Get it from your Tugboat dashboard URL: https://dashboard.tugboatqa.com/[org]/[repo-id]
+          echo "repo_id=${{ vars.TUGBOAT_REPO_ID }}" >> $GITHUB_OUTPUT
+      
+      - name: Trigger Tugboat Preview Build
+        id: trigger-build
+        env:
+          TUGBOAT_TOKEN: ${{ secrets.TUGBOAT_API_TOKEN }}
+          REPO_ID: ${{ vars.TUGBOAT_REPO_ID }}
+          REF: ${{ github.head_ref }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Trigger a preview build via Tugboat API
+          # Build JSON payload with proper variable substitution
+          PAYLOAD=$(jq -n \
+            --arg repo "$REPO_ID" \
+            --arg ref "$REF" \
+            --arg sha "$SHA" \
+            '{repo: $repo, ref: $ref, sha: $sha}')
+          
+          echo "Sending payload: $PAYLOAD"
+          
+          RESPONSE=$(curl -s -X POST \
+            "https://api.tugboatqa.com/v3/previews" \
+            -H "Authorization: Bearer $TUGBOAT_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD")
+          
+          echo "API Response: $RESPONSE"
+          
+          # Extract preview ID from response
+          PREVIEW_ID=$(echo $RESPONSE | jq -r '.id // empty')
+          
+          if [ -z "$PREVIEW_ID" ]; then
+            echo "Failed to create preview. Response: $RESPONSE"
+            exit 1
+          fi
+          
+          echo "preview_id=$PREVIEW_ID" >> $GITHUB_OUTPUT
+          
+          # Get preview details to get the URL
+          PREVIEW_DETAILS=$(curl -s -X GET \
+            "https://api.tugboatqa.com/v3/previews/$PREVIEW_ID" \
+            -H "Authorization: Bearer $TUGBOAT_TOKEN")
+          
+          echo "Preview Details: $PREVIEW_DETAILS"
+          
+          # Extract the preview URL - Tugboat uses 'url' field for the actual preview site
+          PREVIEW_URL=$(echo $PREVIEW_DETAILS | jq -r '.url // empty')
+          
+          # If no direct URL yet, construct the dashboard URL
+          if [ -z "$PREVIEW_URL" ] || [ "$PREVIEW_URL" == "null" ]; then
+            PREVIEW_URL="https://dashboard.tugboatqa.com/preview/$PREVIEW_ID"
+          fi
+          
+          echo "preview_url=$PREVIEW_URL" >> $GITHUB_OUTPUT
+          
+          # Also get the dashboard URL for monitoring
+          DASHBOARD_URL="https://dashboard.tugboatqa.com/preview/$PREVIEW_ID"
+          echo "dashboard_url=$DASHBOARD_URL" >> $GITHUB_OUTPUT
+      
+      - name: Comment on PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const previewId = '${{ steps.trigger-build.outputs.preview_id }}';
+            const previewUrl = '${{ steps.trigger-build.outputs.preview_url }}';
+            const dashboardUrl = '${{ steps.trigger-build.outputs.dashboard_url }}';
+            
+            const comment = `## 🚢 Tugboat Preview Building
+            
+            A Tugboat preview environment is being built for this PR.
+            
+            **Preview ID:** \`${previewId}\`
+            
+            ### 🔗 Links
+            - **Preview Site:** ${previewUrl}
+            - **Build Dashboard:** [Monitor build progress](${dashboardUrl})
+            
+            > **Note:** The preview site URL will be available once the build completes. You can monitor the build progress using the dashboard link above.
+            
+            ---
+            *This preview was triggered by the "Run Tugboat" label.*`;
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: comment
+            });
+      
+      - name: Build Status
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const comment = `## ⚠️ Tugboat Preview Build Failed
+            
+            There was an error triggering the Tugboat preview build.
+            
+            Please check:
+            - The \`TUGBOAT_API_TOKEN\` secret is set correctly
+            - The \`TUGBOAT_REPO_ID\` variable is set correctly
+            - Your Tugboat account has sufficient resources
+            
+            View the [GitHub Actions logs](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}) for more details.`;
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: comment
+            });

@@ -1,0 +1,97 @@
+# Tugboat Configuration for Drupal 11
+# Documentation: https://docs.tugboatqa.com/
+
+services:
+  # PHP Service - This is where Drupal runs
+  php:
+    # Use PHP 8.3 with Apache for Drupal 11
+    image: tugboatqa/php:8.3-apache
+    # Make this the default service (receives HTTP requests)
+    default: true
+    # Set the document root to the Drupal web directory
+    docroot: /web
+    # Expose port 80 for web access
+    expose: 80
+    # Commands to run during different build stages
+    commands:
+      # Init stage: Set up the basic prerequisites
+      init:
+        # Install required PHP extensions for Drupal 11
+        - docker-php-ext-install opcache pdo pdo_mysql
+        # Install additional tools
+        - apt-get update
+        - apt-get install -y git default-mysql-client
+        # Install Composer 2
+        - curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
+        # Link the Apache document root to the Drupal web directory
+        - ln -snf "${TUGBOAT_ROOT}/web" "${DOCROOT}"
+      # Update stage: Install/update dependencies
+      update:
+        # Install Composer dependencies
+        - composer install --optimize-autoloader --no-interaction
+        # Create required directories after Composer install
+        - mkdir -p "${TUGBOAT_ROOT}/web/sites/default/files"
+        - mkdir -p "${TUGBOAT_ROOT}/web/sites/default/files/private"
+        # Set proper permissions for Drupal directories
+        - chgrp -R www-data "${TUGBOAT_ROOT}/web/sites/default/files"
+        - chmod -R 775 "${TUGBOAT_ROOT}/web/sites/default/files"
+        - chmod 644 "${TUGBOAT_ROOT}/web/sites/default/settings.php" || true
+      # Build stage: Build the site and import configuration
+      build:
+        # Create settings.php from default if it doesn't exist
+        - |
+          if [ ! -f "${TUGBOAT_ROOT}/web/sites/default/settings.php" ]; then
+            cp "${TUGBOAT_ROOT}/web/sites/default/default.settings.php" "${TUGBOAT_ROOT}/web/sites/default/settings.php"
+          fi
+        # Make settings.php writable
+        - chmod 755 "${TUGBOAT_ROOT}/web/sites/default/settings.php"
+        # Append Tugboat settings to settings.php
+        - echo "" >> "${TUGBOAT_ROOT}/web/sites/default/settings.php"
+        - echo "// Include Tugboat settings" >> "${TUGBOAT_ROOT}/web/sites/default/settings.php"
+        - echo "if (!empty(\$_ENV['TUGBOAT_PREVIEW_ID']) && file_exists(__DIR__ . '/settings.tugboat.php')) {" >> "${TUGBOAT_ROOT}/web/sites/default/settings.php"
+        - echo "  include __DIR__ . '/settings.tugboat.php';" >> "${TUGBOAT_ROOT}/web/sites/default/settings.php"
+        - echo "}" >> "${TUGBOAT_ROOT}/web/sites/default/settings.php"
+        # Copy Tugboat settings file
+        - cp "${TUGBOAT_ROOT}/.tugboat/settings.tugboat.php" "${TUGBOAT_ROOT}/web/sites/default/"
+        
+        # OPTION 1: Import database from external URL
+        # Replace YOUR_DATABASE_URL with actual URL to your .sql or .sql.gz file
+        # - curl -o /tmp/database.sql.gz YOUR_DATABASE_URL
+        # - gunzip /tmp/database.sql.gz
+        # - mysql -h mysql -u tugboat -ptugboat tugboat < /tmp/database.sql
+        
+        # OPTION 2: Use database dump from repository (if you committed it)
+        # - gunzip < "${TUGBOAT_ROOT}/.tugboat/database.sql.gz" | mysql -h mysql -u tugboat -ptugboat tugboat
+        
+        # OPTION 3: Fresh install (current approach - comment this out if using database import)
+        - vendor/bin/drush site:install standard --db-url=mysql://tugboat:tugboat@mysql:3306/tugboat --site-name="Drupal 11 Preview" --account-name=admin --account-pass=admin -y
+        
+        # Fix UUID mismatch by syncing the site UUID from config
+        - vendor/bin/drush config:set system.site uuid 9b1bc037-b107-4ff3-ba44-e6dad9ec77ee -y
+        
+        # Delete default shortcuts to avoid conflicts during config import
+        - vendor/bin/drush entity:delete shortcut_set default -y || true
+        
+        # Import your configuration to enable all modules and apply settings
+        - vendor/bin/drush config:import -y
+        # Disable CSS and JS aggregation to prevent theme issues
+        - vendor/bin/drush config:set system.performance css.preprocess 0 -y
+        - vendor/bin/drush config:set system.performance js.preprocess 0 -y
+        # Clear caches
+        - vendor/bin/drush cache:rebuild
+        # Generate a one-time login link
+        - vendor/bin/drush user:login --uri="${TUGBOAT_SERVICE_URL}"
+  # MySQL Service - Database for Drupal
+  mysql:
+    # Use MySQL 8.0 (compatible with Drupal 11)
+    image: tugboatqa/mysql:8.0
+    
+    # Commands to run during different build stages
+    commands:
+      # Init stage: Set up the database
+      init:
+        # Create the database
+        - mysql -e "CREATE DATABASE IF NOT EXISTS tugboat;"
+        - mysql -e "CREATE USER IF NOT EXISTS 'tugboat'@'%' IDENTIFIED BY 'tugboat';"
+        - mysql -e "GRANT ALL PRIVILEGES ON tugboat.* TO 'tugboat'@'%';"
+        - mysql -e "FLUSH PRIVILEGES;"
